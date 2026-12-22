@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Alfred</title>
+<meta name="robots" content="noindex"><meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#ffffff">
+<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Alfred">
+<link rel="apple-touch-icon" href="apple-touch-icon.png"><link rel="icon" type="image/png" href="icono-192.png">
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;font:15px system-ui,sans-serif;background:#fff;color:#191919}
+body{display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
+#est{display:none;background:#fff4d6;color:#7a4b00;border-bottom:1px solid #f0d58a;font-weight:600;font-size:13px;padding:7px 12px;text-align:center}#est.on{display:block}
+#marco{flex:1;width:100%;border:0;display:none}#marco.on{display:block}
+#hoja{flex:1;overflow:auto;padding:28px 22px}#hoja.off{display:none}
+#hoja textarea{width:100%;font:16px monospace;padding:10px;border:1px solid #c9d1df;border-radius:10px}
+.b{display:inline-block;background:#023680;color:#fff;border:0;border-radius:12px;padding:12px 18px;font:600 15px system-ui,sans-serif;text-decoration:none;margin:10px 8px 0 0}
+.b.c{background:#e8edf6;color:#023680}
+#aviso{position:fixed;left:12px;right:12px;bottom:calc(84px + env(safe-area-inset-bottom));z-index:9;display:none;background:#191919;color:#fff;padding:12px 14px;border-radius:12px;white-space:pre-wrap;max-height:50vh;overflow:auto;text-align:center}#aviso.on{display:block}
+#doc{position:fixed;inset:0;z-index:8;background:#fff;display:none;flex-direction:column;padding:calc(12px + env(safe-area-inset-top)) 14px 14px}#doc.on{display:flex}
+#doc .v{flex:1;overflow:auto;margin-top:12px;display:flex;align-items:center;justify-content:center;text-align:center}#doc img{max-width:100%}
+</style></head><body>
+<div id="est"></div>
+<iframe id="marco" title="Panel de Alfred"></iframe>
+<div id="hoja"><h2>Alfred</h2><p id="hojat">Cargando…</p>
+<div id="entrar" hidden><p>Pega aquí el enlace que te da Alfred en Telegram al escribirle <b>/app</b>:</p>
+<textarea id="pega" rows="4" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea><button class="b" id="pegab">Entrar</button></div></div>
+<div id="aviso" role="status"></div>
+<div id="doc"><div><button class="b c" id="dcer">✕ Cerrar</button><a class="b" id="dabr" target="_blank">Abrir</a><button class="b" id="dcom">Compartir</button></div><div class="v" id="dver"></div></div>
+<script>
+'use strict';
+// App de Alfred sin Tailscale. Esta página no lleva ningún dato: el panel llega cifrado y se abre aquí, con la clave del móvil.
+var $ = function (i) { return document.getElementById(i); }, CFG = null, CLAVE = null, PASE = '', VER = 0, TPANEL = 0, PIDIENDO = null;
+var esIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+var CALC = '../calculadora-armero/';
+
+// ---------- claves y cifrado ----------
+function bytes(t) { var s = atob(t), b = new Uint8Array(s.length); for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return b; }
+function texto64(b) { var s = ''; for (var i = 0; i < b.length; i += 32768) s += String.fromCharCode.apply(null, b.subarray(i, i + 32768)); return btoa(s); }
+var TE = new TextEncoder(), TD = new TextDecoder();
+async function deriva(uso) {
+  var k = await crypto.subtle.importKey('raw', TE.encode(CFG.k), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, TE.encode(uso)));
+}
+async function claves() {
+  CLAVE = await crypto.subtle.importKey('raw', await deriva('alfred-cifrado-v1'), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  PASE = Array.from(await deriva('alfred-acceso-v1'), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+}
+async function cifrar(obj, para) {
+  var n = crypto.getRandomValues(new Uint8Array(12));
+  var c = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv: n, additionalData: TE.encode(para)}, CLAVE, TE.encode(JSON.stringify(obj))));
+  var j = new Uint8Array(12 + c.length); j.set(n); j.set(c, 12); return texto64(j);
+}
+async function descifrar(t, para) {
+  var b = bytes(t), z = await crypto.subtle.decrypt({name: 'AES-GCM', iv: b.subarray(0, 12), additionalData: TE.encode(para)}, CLAVE, b.subarray(12));
+  return JSON.parse(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+}
+
+// ---------- hablar con el puente ----------
+async function puente(d, ms) {
+  d.k = PASE;
+  var c = new AbortController(), t = setTimeout(function () { c.abort(); }, ms || 30000);
+  try {
+    var r = await fetch(CFG.u, {method: 'POST', body: JSON.stringify(d), signal: c.signal, credentials: 'omit'});   // texto plano: sin permiso previo
+    var j = await r.json();
+    if (!j.ok) { var e = new Error(j.e); e.puente = j.e; throw e; }
+    return j;
+  } finally { clearTimeout(t); }
+}
+var espera = function (ms) { return new Promise(function (s) { setTimeout(s, ms); }); };
+
+// ---------- última copia del panel (guardada cifrada, para verla sin conexión) ----------
+function bd() { return new Promise(function (s, n) { var r = indexedDB.open('alfred-nube', 1);
+  r.onupgradeneeded = function () { r.result.createObjectStore('c'); }; r.onsuccess = function () { s(r.result); }; r.onerror = function () { n(r.error); }; }); }
+async function guarda(v) { try { (await bd()).transaction('c', 'readwrite').objectStore('c').put(v, 'panel'); } catch (e) {} }
+async function guardado() { try { var o = (await bd()).transaction('c').objectStore('c').get('panel');
+  return await new Promise(function (s) { o.onsuccess = function () { s(o.result); }; o.onerror = function () { s(null); }; }); } catch (e) { return null; } }
+
+// ---------- pantalla ----------
+var AVT = 0;
+function aviso(t, ms) { var a = $('aviso'); a.textContent = t; a.classList.add('on'); clearTimeout(AVT); AVT = setTimeout(function () { a.classList.remove('on'); }, ms || 4500); }
+$('aviso').onclick = function () { this.classList.remove('on'); };
+function hora(t) { var d = new Date(t * 1000), h = d.toLocaleTimeString('es-ES', {hour: '2-digit', minute: '2-digit'});
+  return d.toDateString() === new Date().toDateString() ? 'las ' + h : 'el ' + d.toLocaleDateString('es-ES', {day: '2-digit', month: '2-digit'}) + ' a las ' + h; }
+function dormido() { return Date.now() / 1000 - TPANEL > 780; }      // el PC sube el panel cada 5 min: si lleva 13 sin subirlo, está suspendido
+function estado(sinRed) {
+  var e = $('est'), t = !TPANEL ? '' : sinRed ? '📴 Sin conexión · datos de ' + hora(TPANEL)
+    : dormido() ? '😴 PC suspendido · datos de ' + hora(TPANEL) + ' · lo que pulses se hará al despertar' : '';
+  e.textContent = t; e.classList.toggle('on', !!t);
+}
+function hoja(t, pedir) { $('hojat').textContent = t; $('entrar').hidden = !pedir; $('hoja').classList.remove('off'); $('marco').classList.remove('on'); }
+async function pinta(d, v) {
+  var p = await descifrar(d, 'panel'), m = $('marco'), y = 0, pest = '';
+  try { var w = m.contentWindow; y = w.scrollY; var a = w.document.querySelector('#nav a.on[data-t]'); pest = a ? a.getAttribute('data-t') : '';
+    if (w.ACC_ABIERTO || w.document.querySelector('#gmod.on,#cmod.on')) return false; } catch (e) {}      // está rellenando algo: no se lo quito
+  VER = v; TPANEL = p.t;
+  m.onload = function () { try { var w = m.contentWindow; if (pest) { var a = w.document.querySelector('#nav a[data-t="' + pest + '"]'); if (a) a.click(); } if (y) w.scrollTo(0, y); } catch (e) {} };
+  m.srcdoc = p.html; m.classList.add('on'); $('hoja').classList.add('off');
+  return true;
+}
+async function pide() {
+  if (PIDIENDO) return PIDIENDO;
+  PIDIENDO = (async function () {
+    try {
+      var j = await puente({a: 'panel', v: VER});
+      if (j.d) { if (await pinta(j.d, j.v)) guarda({v: j.v, d: j.d}); }
+      else if (!j.v) hoja('El puente funciona, pero el PC aún no ha subido el panel. Prueba en unos minutos.');
+      estado(false); return true;
+    } catch (e) {
+      if (e.puente === 'clave' || e.name === 'OperationError') { hoja('La clave ha cambiado. Pide un enlace nuevo a Alfred con /app.', true); return false; }
+      if (!TPANEL) hoja('No conecto. ¿Tienes internet? Vuelve a abrir la app en un momento.'); else estado(true);
+      return false;
+    } finally { PIDIENDO = null; }
+  })();
+  return PIDIENDO;
+}
+// Tras un botón: el PC rehace el panel y Drive tarda unos segundos en subirlo
+var RECARGA = 0;
+window.alfredRecarga = async function () {
+  var yo = ++RECARGA, v = VER;
+  for (var i = 0; i < 8 && yo === RECARGA && v === VER; i++) { await pide(); if (v !== VER || dormido()) return; await espera(5000); }
+};
+setInterval(function () { if (CFG && !document.hidden) pide().then(pendientes); }, 60000);
+document.addEventListener('visibilitychange', function () { if (CFG && !document.hidden) pide().then(pendientes); });
+
+// ---------- órdenes ----------
+function lista() { try { return JSON.parse(localStorage.getItem('alfred_pend') || '[]'); } catch (e) { return []; } }
+function ponLista(l) { localStorage.setItem('alfred_pend', JSON.stringify(l.slice(-50))); }
+function quita(id) { ponLista(lista().filter(function (x) { return x.id !== id; })); }
+function nuevoId() { return texto64(crypto.getRandomValues(new Uint8Array(18))).replace(/\+/g, '-').replace(/\//g, '_'); }
+var VIVAS = {};
+async function orden(m, p, b) {
+  var id = nuevoId(), t0 = Date.now(), d = await cifrar({t: Math.floor(t0 / 1000), m: m, p: p, b: b || ''}, 'orden:' + id), doc = p.indexOf('/doc') === 0;
+  for (var i = 0; ; i++) {        // mismo id en cada intento: aunque llegue dos veces, se hace una
+    try { await puente({a: 'orden', id: id, d: d}, 90000); break; } catch (e) { if (e.puente || i >= 2) throw e; await espera(2000); }
+  }
+  if (!doc) ponLista(lista().concat({id: id, t: t0}));
+  VIVAS[id] = 1;
+  try {
+    var largo = p === '/alfred' || p === '/gasto', tope = dormido() ? 20000 : largo ? 300000 : 120000;
+    while (Date.now() - t0 < tope) {
+      await espera(Date.now() - t0 < 30000 ? 1500 : 4000);
+      try { var j = await puente({a: 'resp', id: id}); if (j.d) { var r = await descifrar(j.d, 'resp:' + id); quita(id); return r; } } catch (e) { if (e.puente) throw e; }
+    }
+  } finally { delete VIVAS[id]; }
+  if (doc) return {s: 504, x: dormido() ? 'El PC está suspendido: los documentos se ven cuando despierte.' : 'El PC tarda en contestar. Prueba otra vez.'};
+  return {s: 202, x: dormido() ? '😴 El PC está suspendido. Orden guardada: se hará cuando despierte.' : '⏳ Orden guardada. El PC tarda en contestar; te aviso aquí cuando esté hecha.'};
+}
+async function pendientes() {      // respuestas de órdenes que quedaron esperando
+  var l = lista(), n = 0;
+  for (var i = 0; i < l.length; i++) {
+    if (VIVAS[l[i].id]) continue;
+    if (Date.now() - l[i].t > 6 * 864e5) { quita(l[i].id); continue; }
+    try { var j = await puente({a: 'resp', id: l[i].id}); if (j.d) { var r = await descifrar(j.d, 'resp:' + l[i].id); quita(l[i].id); aviso(r.x || 'Hecho', 9000); n++; await espera(1500); } } catch (e) { return; }
+  }
+  if (n) pide();
+}
+
+// ---------- documentos ----------
+async function verDoc(f, nombre) {
+  aviso('Pidiendo el documento al PC…', 120000);
+  try {
+    var r = await orden('GET', '/doc?f=' + f);
+    if (r.s !== 200) return aviso(r.x || 'No he podido abrirlo.', 7000);
+    $('aviso').classList.remove('on');
+    var ext = (r.n.split('.').pop() || 'pdf'), arch = new File([bytes(r.b)], (nombre || r.n.replace(/\.[^.]+$/, '')) + '.' + ext, {type: r.ct}), u = URL.createObjectURL(arch), v = $('dver');
+    v.textContent = '';
+    if (/^image\//.test(r.ct)) { var im = document.createElement('img'); im.src = u; v.appendChild(im); } else v.textContent = '📄 ' + arch.name;
+    $('dabr').href = u;
+    var puede = navigator.canShare && navigator.canShare({files: [arch]});
+    $('dcom').style.display = puede ? '' : 'none';
+    $('dcom').onclick = function () { navigator.share({files: [arch], title: arch.name}).catch(function () {}); };
+    $('dcer').onclick = function () { $('doc').classList.remove('on'); URL.revokeObjectURL(u); };
+    $('doc').classList.add('on');
+  } catch (e) { aviso('No conecto. Prueba otra vez.', 6000); }
+}
+
+// El panel es el de siempre: aquí se le cambia por dónde van los botones, antes de que arranque
+window.alfredPrepara = function (w) {
+  w.fetch = function (u, o) {
+    u = String(u && u.url || u).replace(/^http:\/\/127\.0\.0\.1:\d+/, '');
+    var ruta = u.split('?')[0], R = function (t, s) { return new w.Response(t, {status: s || 200}); };
+    if (u[0] !== '/') return Promise.reject(new Error('fuera'));
+    if (ruta === '/ping') return Promise.resolve(R('ok'));
+    if (ruta === '/calc') return Promise.resolve(R(''));
+    return orden((o && o.method) || 'GET', u, o && o.body).then(function (r) { return R(r.x || '', r.s === 202 ? 200 : r.s); });
+  };
+  w.document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href]'); if (!a) return;
+    var h = a.getAttribute('href');
+    if (h.indexOf('/doc?f=') === 0) { e.preventDefault(); e.stopPropagation(); verDoc(h.slice(7)); }
+    else if (/^(https?|tg):/.test(h)) a.target = '_blank';
+  }, true);
+  w.addEventListener('DOMContentLoaded', function () {
+    w.acMostrar = function (el) { verDoc(el.dataset.f, el.dataset.n); return false; };
+    w.acImprimir = w.acMostrar;
+    var c = w.document.getElementById('app-calc'), m = w.document.getElementById('cmod');
+    if (c && m) c.onclick = function () { if (!m.querySelector('iframe')) { var f = w.document.createElement('iframe'); f.src = new URL(CALC, location.href).href; f.title = 'Márgenes'; m.appendChild(f); } m.classList.add('on'); };
+  });
+};
+
+// ---------- entrada ----------
+function leeEnlace(t) {
+  try {
+    var h = t.trim().split('#').pop().replace(/-/g, '+').replace(/_/g, '/'), c = JSON.parse(atob(h));
+    return /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(c.u) || (location.hostname === 'localhost' && /^http:\/\/localhost:\d+\//.test(c.u)) ? (c.k ? {u: c.u, k: c.k} : null) : null;
+  } catch (e) { return null; }
+}
+async function entra(c) {
+  CFG = c; VER = 0; await claves();
+  var g = await guardado();
+  if (g) try { await pinta(g.d, g.v); estado(false); } catch (e) {}
+  if (await pide()) pendientes();
+}
+$('pegab').onclick = function () {
+  var c = leeEnlace($('pega').value);
+  if (!c) return aviso('Ese enlace no es de Alfred. Cópialo entero.');
+  localStorage.setItem('alfred_cfg', JSON.stringify(c)); $('pega').value = ''; $('entrar').hidden = true; $('hojat').textContent = 'Cargando…'; entra(c);
+};
+(function () {
+  var c = location.hash.length > 20 ? leeEnlace(location.hash) : null;
+  if (c) localStorage.setItem('alfred_cfg', JSON.stringify(c));
+  else try { c = JSON.parse(localStorage.getItem('alfred_cfg')); } catch (e) {}
+  // iPhone: la app instalada no comparte memoria con Safari; sin manifiesto, el icono guarda el enlace entero (con la clave) y entra solo.
+  // Android sí la comparte: manifiesto normal y fuera la clave de la barra.
+  if (!esIOS) { var l = document.createElement('link'); l.rel = 'manifest'; l.href = 'manifest.webmanifest'; document.head.appendChild(l); if (location.hash) history.replaceState(null, '', location.pathname); }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
+  if (c) entra(c); else hoja('', true);
+})();
+</script></body></html>
